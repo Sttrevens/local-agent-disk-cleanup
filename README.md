@@ -6,7 +6,7 @@ When disk space gets tight on an agent-heavy machine, two common fixes go wrong:
 
 This skill splits the problem around five recurring patterns:
 
-1. **Bloat hides in `scratch/`, stacked runtimes, and duplicate VM bundles.** Clearing temporary `scratch/` folders, old versioned runtimes under `~/.local/share/*`, and unused desktop `vm_bundles` recovers tens of gigabytes without touching transcripts.
+1. **Bloat hides in `scratch/`, `visualizations/`, stacked worktrees and runtimes, `/tmp` QA dumps, and duplicate VM bundles.** Clearing temporary `scratch/` folders, stale `/tmp` and `$TMPDIR` runs, clean git worktrees (`dirty=0`), old versioned runtimes under `~/.local/share/*`, and unused desktop `vm_bundles` recovers tens of gigabytes without touching transcripts.
 2. **Project `output/` and `captures/` split roughly 90/10.** Untracked folders hold thousands of PNG/JPG render frames, raw captures, Playwright browser caches, `.ndjson` logs, and old candidates right next to final `.mp4`, `.dmg`, `.pptx`, or `.glb` deliverables. Keep the finals and drop the intermediates.
 3. **Memory, symlinks, and live databases stay separate.** Age-based session pruning skips `memory/` (`MEMORY.md`, `CLAUDE.md`) and active configs. Runtime pruning keeps the live symlink target plus the latest versions. Open `.sqlite` databases are flagged rather than hot-deleted.
 4. **Virtual mounts and FileProvider folders are handled explicitly.** The scanner stays on the local device to avoid stalling on FUSE or cloud mounts, and flags macOS iCloud-backed `~/Documents` and `~/Desktop` folders so moves to Trash use `/usr/bin/trash` instead of hanging on POSIX `mv`.
@@ -15,8 +15,8 @@ This skill splits the problem around five recurring patterns:
 ## How it works
 
 1. The agent runs `scripts/scan_agent_disk.py` (read-only, Python 3.9+ stdlib only) and presents a three-tier menu:
-   - **Green**: regenerable build caches (`target/`, Unity `Library/`, `.next/`), package/browser caches (`uv`, `npm`, `pnpm`, `ms-playwright`), Docker build cache, agent `scratch/`, stacked old runtimes, pure QA/log dumps.
-   - **Yellow**: sessions older than N days (excluding `memory/`), retired tools or old VM bundles, stacked `backups/` (keeping the latest one plus `data/`), and `output/` folders stripped down to final deliverables.
+   - **Green**: regenerable build caches (`target/`, Unity `Library/`, `.next/`), package/browser caches (`uv`, `npm`, `pnpm`, `ms-playwright`), Docker build cache, agent `scratch/`, stale `/tmp` and `$TMPDIR` QA dirs, clean non-active `worktrees/` (`dirty=0`), stacked old runtimes, pure QA/log dumps.
+   - **Yellow**: sessions older than N days (excluding `memory/`), idle `visualizations/` dumps, dirty `worktrees/` with uncommitted changes, retired tools or old VM bundles, stacked `backups/` (keeping the latest one plus `data/`), and `output/` folders stripped down to final deliverables.
    - **Red**: running services, open SQLite DBs, active CI VMs, mixed personal folders, and IM app containers.
 2. You pick which tiers or items to clean and choose permanent delete or move to Trash per tier. The agent runs one pass and reports before/after `df -h` free space.
 

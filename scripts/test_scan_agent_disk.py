@@ -221,6 +221,54 @@ class ScanAgentDiskTest(unittest.TestCase):
         md = sad.render_markdown(report)
         self.assertIn("B-EN.mp4", md)
 
+    def test_codex_worktrees_visualizations_and_temp_dirs(self) -> None:
+        # 1. Worktrees: clean, dirty, and active
+        wt_root = os.path.join(self.home, ".codex/worktrees")
+        clean_repo = os.path.join(wt_root, "clean-wt/app")
+        dirty_repo = os.path.join(wt_root, "dirty-wt/app")
+        active_repo = os.path.join(wt_root, "live-wt/app")
+        for r in (clean_repo, dirty_repo, active_repo):
+            os.makedirs(r, exist_ok=True)
+            subprocess.check_call(["git", "-C", r, "init", "-q"])
+            subprocess.check_call(["git", "-C", r, "config", "user.email", "test@example.com"])
+            subprocess.check_call(["git", "-C", r, "config", "user.name", "Test"])
+            write_bytes(os.path.join(r, "blob.bin"), 2 * 1024 * 1024)
+            subprocess.check_call(["git", "-C", r, "add", "blob.bin"])
+            subprocess.check_call(["git", "-C", r, "commit", "-q", "-m", "init"])
+        # Make dirty-wt dirty
+        write_bytes(os.path.join(dirty_repo, "untracked.txt"), 1024)
+
+        # 2. Visualizations (idle vs active tested via procs)
+        viz_dir = os.path.join(self.home, ".codex/visualizations/2026/12/run1")
+        write_bytes(os.path.join(viz_dir, "tiles.bin"), 3 * 1024 * 1024)
+
+        # 3. Temp dir scan: stale user dir (green), active dir (red), system prefix (skipped)
+        fake_tmp = os.path.join(self.home, "fake-tmp")
+        write_bytes(os.path.join(fake_tmp, "agent-qa.abc123/dump.bin"), 3 * 1024 * 1024, self.old_ts)
+        write_bytes(os.path.join(fake_tmp, "live-job.xyz999/out.bin"), 3 * 1024 * 1024, self.new_ts)
+        write_bytes(os.path.join(fake_tmp, "com.apple.fileproviderd/x.bin"), 3 * 1024 * 1024, self.new_ts)
+
+        procs = [
+            f"node {active_repo}/index.js",
+            f"python {os.path.join(fake_tmp, 'live-job.xyz999')}/run.py",
+            f"zsh {viz_dir}/verify.sh",
+        ]
+        agents = sad.scan_agent_dirs(self.home, time.time() - 30 * 86400, 1024 * 1024, procs)
+        codex_subs = {s["kind"]: s for s in agents[0]["sub_findings"]}
+        self.assertEqual(codex_subs["clean_worktrees"]["tier"], "green")
+        self.assertIn("clean-wt", codex_subs["clean_worktrees"]["note"])
+        self.assertEqual(codex_subs["dirty_worktrees"]["tier"], "yellow")
+        self.assertIn("dirty-wt", codex_subs["dirty_worktrees"]["note"])
+        self.assertEqual(codex_subs["active_worktrees"]["tier"], "red")
+        self.assertIn("live-wt", codex_subs["active_worktrees"]["note"])
+        self.assertEqual(codex_subs["active_visualizations"]["tier"], "red")
+
+        temps = sad.scan_temp_dirs(1024 * 1024, procs, tmp_roots=[fake_tmp])
+        by_lbl = {t["label"]: t for t in temps}
+        self.assertEqual(by_lbl["temp/agent-qa.abc123"]["tier"], "green")
+        self.assertEqual(by_lbl["temp/live-job.xyz999"]["tier"], "red")
+        self.assertNotIn("temp/com.apple.fileproviderd", by_lbl)
+
 
 if __name__ == "__main__":
     unittest.main()

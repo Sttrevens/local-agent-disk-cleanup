@@ -183,6 +183,153 @@ def check_fileprovider_paths(home: str) -> list[str]:
     return found
 
 
+TEMP_SYSTEM_PREFIXES = (
+    "com.apple.",
+    "com.openai.",
+    "playwright_chromiumdev_profile-",
+)
+
+
+def git_dirty_count(repo_dir: str) -> int | None:
+    if not os.path.exists(os.path.join(repo_dir, ".git")):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", repo_dir, "status", "--porcelain"],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        ).decode(errors="replace")
+        return len([ln for ln in out.splitlines() if ln.strip()])
+    except Exception:
+        return None
+
+
+def inspect_worktrees_dir(wt_root: str, proc_blob: str) -> list[dict[str, Any]]:
+    """Split a worktrees/ container into active (RED), dirty (YELLOW), and clean (GREEN)."""
+    active_bytes, active_names = 0, []
+    dirty_bytes, dirty_names = 0, []
+    clean_bytes, clean_names = 0, []
+    for entry in sorted(os.listdir(wt_root)):
+        wp = os.path.join(wt_root, entry)
+        if not os.path.isdir(wp) or os.path.islink(wp):
+            continue
+        sz = dir_stats(wp)["bytes"]
+        if wp.lower() in proc_blob or f"worktrees/{entry.lower()}" in proc_blob:
+            active_bytes += sz
+            active_names.append(entry)
+            continue
+        # Check inner git worktree (either wp itself or direct child dir)
+        dirty: int | None = git_dirty_count(wp)
+        if dirty is None:
+            try:
+                for sub in os.listdir(wp):
+                    sp = os.path.join(wp, sub)
+                    if os.path.isdir(sp) and os.path.exists(os.path.join(sp, ".git")):
+                        dirty = git_dirty_count(sp)
+                        break
+            except OSError:
+                pass
+        if dirty == 0:
+            clean_bytes += sz
+            clean_names.append(entry)
+        else:
+            dirty_bytes += sz
+            dirty_names.append(entry)
+
+    out: list[dict[str, Any]] = []
+    if clean_bytes > 0:
+        out.append(
+            {
+                "tier": "green",
+                "kind": "clean_worktrees",
+                "path": wt_root,
+                "bytes": clean_bytes,
+                "gb": gb(clean_bytes),
+                "note": f"{len(clean_names)} clean worktrees (dirty=0, run git worktree prune after delete): {', '.join(clean_names[:5])}",
+            }
+        )
+    if dirty_bytes > 0:
+        out.append(
+            {
+                "tier": "yellow",
+                "kind": "dirty_worktrees",
+                "path": wt_root,
+                "bytes": dirty_bytes,
+                "gb": gb(dirty_bytes),
+                "note": f"{len(dirty_names)} worktrees with uncommitted changes: {', '.join(dirty_names[:5])}",
+            }
+        )
+    if active_bytes > 0:
+        out.append(
+            {
+                "tier": "red",
+                "kind": "active_worktrees",
+                "path": wt_root,
+                "bytes": active_bytes,
+                "gb": gb(active_bytes),
+                "note": f"{len(active_names)} active in running processes: {', '.join(active_names[:5])}",
+            }
+        )
+    return out
+
+
+def scan_temp_dirs(
+    min_bytes: int, procs: list[str], tmp_roots: list[str] | None = None
+) -> list[dict[str, Any]]:
+    """Scan user-owned temp dirs under /private/tmp (or /tmp) and $TMPDIR for large agent/QA dumps."""
+    if tmp_roots is None:
+        raw_roots = ["/tmp", os.environ.get("TMPDIR", "")]
+        seen: set[str] = set()
+        tmp_roots = []
+        for r in raw_roots:
+            if not r or not os.path.isdir(r):
+                continue
+            rp = os.path.realpath(r)
+            if rp not in seen:
+                seen.add(rp)
+                tmp_roots.append(rp)
+
+    proc_blob = "\n".join(procs).lower()
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    findings: list[dict[str, Any]] = []
+    for root in tmp_roots:
+        if not os.path.isdir(root):
+            continue
+        try:
+            entries = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.startswith(".") or entry.startswith(TEMP_SYSTEM_PREFIXES):
+                continue
+            ep = os.path.join(root, entry)
+            try:
+                st = os.lstat(ep)
+            except OSError:
+                continue
+            if os.path.islink(ep) or not os.path.isdir(ep):
+                continue
+            if uid is not None and st.st_uid != uid:
+                continue
+            dst = dir_stats(ep)
+            if dst["bytes"] < min_bytes:
+                continue
+            is_active = ep.lower() in proc_blob or entry.lower() in proc_blob
+            findings.append(
+                {
+                    "label": f"temp/{entry}",
+                    "path": ep,
+                    "bytes": dst["bytes"],
+                    "gb": gb(dst["bytes"]),
+                    "latest": fmt_date(dst["latest_mtime"]),
+                    "tier": "red" if is_active else "green",
+                    "note": "referenced by active process" if is_active else f"stale temp dir (last touched {fmt_date(dst['latest_mtime'])})",
+                }
+            )
+    findings.sort(key=lambda x: x["bytes"], reverse=True)
+    return findings
+
+
 def scan_agent_dirs(
     home: str, cutoff_ts: float, min_bytes: int, procs: list[str]
 ) -> list[dict[str, Any]]:
@@ -302,6 +449,26 @@ def scan_agent_dirs(
                                 "note": f"codex {fn}",
                             }
                         )
+                elif fn == "visualizations" and os.path.isdir(fp):
+                    sz = dir_stats(fp)["bytes"]
+                    if sz >= min_bytes // 2:
+                        is_active = fp.lower() in proc_blob
+                        item["sub_findings"].append(
+                            {
+                                "tier": "red" if is_active else "yellow",
+                                "kind": "active_visualizations" if is_active else "visualizations",
+                                "path": fp,
+                                "bytes": sz,
+                                "gb": gb(sz),
+                                "note": "active job writing inside visualizations/ — wait until finished"
+                                if is_active
+                                else "Codex visualization/preview dumps",
+                            }
+                        )
+                elif fn == "worktrees" and os.path.isdir(fp):
+                    for wf in inspect_worktrees_dir(fp, proc_blob):
+                        if wf["bytes"] >= min_bytes // 2:
+                            item["sub_findings"].append(wf)
 
         if name == ".pi":
             agent_sub = os.path.join(p, "agent")
@@ -762,6 +929,16 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"| {c['label']} | {c['tier'].upper()} | {sz_txt} | `{c['path']}` |")
         lines.append("")
 
+    if report.get("temp_dirs"):
+        lines.append("## 2b. System Temp Directories (`/tmp` & `$TMPDIR`)")
+        lines.append("| Temp Dir | Tier | Size (GB) | Latest | Path | Note |")
+        lines.append("|---|---|---:|---|---|---|")
+        for t in report["temp_dirs"]:
+            lines.append(
+                f"| `{t['label']}` | {t['tier'].upper()} | {t['gb']:.2f} | {t['latest']} | `{t['path']}` | {t['note']} |"
+            )
+        lines.append("")
+
     if report["projects"]:
         lines.append("## 3. Project Build Caches & Output/Captures (90/10 Check)")
         lines.append("| Repo | Path | Size (GB) | Kind | Tracked | Details |")
@@ -796,6 +973,7 @@ def build_report(
     min_mb: int,
     projects_only: bool,
     include_external: bool,
+    tmp_roots: list[str] | None = None,
 ) -> dict[str, Any]:
     home = os.path.abspath(os.path.expanduser(home))
     du = shutil.disk_usage(home)
@@ -805,6 +983,11 @@ def build_report(
 
     agents = [] if projects_only else scan_agent_dirs(home, cutoff_ts, min_bytes, procs)
     dev_caches = [] if projects_only else scan_dev_caches(home, min_bytes, include_external, procs)
+    temp_dirs = (
+        []
+        if projects_only or (not include_external and tmp_roots is None)
+        else scan_temp_dirs(min_bytes, procs, tmp_roots=tmp_roots)
+    )
     projects = scan_projects(projects_roots, min_bytes)
 
     return {
@@ -822,6 +1005,7 @@ def build_report(
         "fileprovider_dirs": check_fileprovider_paths(home) if include_external else [],
         "agents": agents,
         "dev_caches": dev_caches,
+        "temp_dirs": temp_dirs,
         "projects": projects,
     }
 

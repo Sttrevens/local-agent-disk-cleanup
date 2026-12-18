@@ -11,7 +11,7 @@ Find what is actually eating disk space on a local-Agent machine, separate regen
 
 ## Five patterns that matter
 
-1. **Agent bloat is usually `scratch/`, stacked runtimes, or duplicate VM bundles, not old transcripts.** Check `scratch/` dirs, stacked versioned runtimes under `~/.local/share/*`, and desktop `vm_bundles` before touching conversation history.
+1. **Agent bloat is usually `scratch/`, `visualizations/`, stacked worktrees/runtimes, `/tmp` QA dumps, or duplicate VM bundles — not old transcripts.** Check `scratch/`, `visualizations/`, clean `worktrees/` (`dirty=0`), `/tmp` & `$TMPDIR` user test dirs, stacked runtimes under `~/.local/share/*`, and desktop `vm_bundles` before touching conversation history.
 2. **Project `output/` and `captures/` split roughly 90/10.** Most of the size is untracked PNG/JPG frame sequences, raw screen captures, Playwright profiles, `.ndjson` logs, and superseded candidates; the remaining ~10% often holds the only copy of final `.mp4`, `.dmg`, `.pptx`, or `.glb` deliverables. Keep the finals and drop the intermediates.
 3. **Keep memory, live links, and open databases intact.** Exclude `memory/` (`MEMORY.md`, `CLAUDE.md`), active configs, and symlink targets (e.g. `runtime-current`) when pruning by age or version count. Quit the owning client before compacting or removing an active `.sqlite` file.
 4. **Skip virtual mounts and use OS trash for FileProvider folders.** Virtual/cloud mounts (`~/OrbStack`, `~/Library/CloudStorage`) stall recursive scans. On macOS, `mv` from iCloud-backed `~/Documents` or `~/Desktop` (`com.apple.file-provider-domain-id`) into `~/.Trash` can hang; use `/usr/bin/trash` for those paths.
@@ -34,8 +34,8 @@ Useful flags:
 
 Group findings into three tiers (put long tables in a report file and keep chat concise):
 
-- **Green (regenerable / temp)**: Agent `scratch/` dirs, old stacked runtime versions (keeping active symlink/config target + latest 2–3), build caches (`target/`, Unity `Library/`, `.next/`), package/browser caches (`uv`, `npm`, `pnpm`, `ms-playwright`), Docker build cache & stopped containers, pure QA/Playwright/log folders.
-- **Yellow (aged / retired / 90-10 prune)**: Sessions older than N days (excluding `memory/` & configs), retired tool dirs/old VM bundles, stacked `backups/` (keeping latest 1 + live `data/`), and `output/` video folders stripped down to final deliverables.
+- **Green (regenerable / temp)**: Agent `scratch/` dirs, stale `/tmp` & `$TMPDIR` QA dirs, clean non-active `worktrees/` (`dirty=0`, followed by `git worktree prune`), old stacked runtime versions (keeping active symlink/config target + latest 2–3), build caches (`target/`, Unity `Library/`, `.next/`), package/browser caches (`uv`, `npm`, `pnpm`, `ms-playwright`), Docker build cache & stopped containers, pure QA/Playwright/log folders.
+- **Yellow (aged / retired / 90-10 prune)**: Sessions older than N days (excluding `memory/` & configs), idle `visualizations/` dumps, dirty `worktrees/` with uncommitted changes, retired tool dirs/old VM bundles, stacked `backups/` (keeping latest 1 + live `data/`), and `output/` video folders stripped down to final deliverables.
 - **Red (leave untouched)**: Running daemons, open SQLite DBs, active CI VMs/runners, mixed personal-asset folders (e.g. Downloads archives containing photos/raw footage), and IM app containers (clean WeChat/Feishu inside their app settings).
 
 Ask once which tiers or items to clean and whether each tier should be permanently deleted or moved to Trash.
